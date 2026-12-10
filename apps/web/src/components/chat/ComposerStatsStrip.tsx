@@ -71,6 +71,8 @@ interface SessionStats {
   readonly toolMs: number;
   readonly avgTtftMs: number | null;
   readonly tps: number | null;
+  /** Decode (first-token to settled) time the TPS is based on, when credible. */
+  readonly generationMs: number | null;
 }
 
 interface TokenStats {
@@ -98,31 +100,25 @@ function aggregateSessionStats(
 ): SessionStats {
   let steps = 0;
   let userTurns = 0;
-  let itemLlmMs = 0;
   let toolMs = 0;
-  let waitMs = 0;
+  let itemLlmMs = 0;
 
   for (const item of items) {
     if (item.type === "user_message") userTurns += 1;
     if (!NON_STEP_ITEM_TYPES.has(item.type)) steps += 1;
-
-    if (LLM_ITEM_TYPES.has(item.type)) {
-      const durationMs = durationMsOf(item);
-      if (durationMs !== null) itemLlmMs += durationMs;
-    } else if (TOOL_ITEM_TYPES.has(item.type)) {
+    if (TOOL_ITEM_TYPES.has(item.type)) {
       const durationMs = durationMsOf(item);
       if (durationMs !== null) toolMs += durationMs;
-    } else if (item.type === "user_input_request") {
+    } else if (LLM_ITEM_TYPES.has(item.type)) {
       const durationMs = durationMsOf(item);
-      if (durationMs !== null) waitMs += durationMs;
+      if (durationMs !== null) itemLlmMs += durationMs;
     }
   }
 
-  // Assistant/reasoning item durations are unreliable (some providers stamp
-  // startedAt at completion), so LLM time is derived as turn wall-clock minus
-  // measured tool execution and time spent waiting on the user. The item sum
-  // is only a fallback when no turn has completed yet.
-  let wallMs = 0;
+  // Harness step accounting: step = prev tool end → first fragment (TTFT) →
+  // settled reply; generation (decode) = settled − first fragment.
+  // Completion-stamped providers yield near-zero decode windows; turns whose
+  // decode is under 2% of model time are excluded from the TPS basis.
   const ttftSamples: number[] = [];
   const itemsByTurn = new Map<string, ComposerStatsItem[]>();
   for (const item of items) {
@@ -132,41 +128,78 @@ function aggregateSessionStats(
     if (list === undefined) itemsByTurn.set(key, [item]);
     else list.push(item);
   }
+
+  let modelMs = 0;
+  let credibleOutputTokens = 0;
+  let credibleDecodeMs = 0;
+
   for (const turn of turns) {
-    const startedAt = epochMillis(turn.startedAt as WireTime);
-    const completedAt = epochMillis(turn.completedAt as WireTime);
-    if (Number.isFinite(startedAt) && Number.isFinite(completedAt) && completedAt > startedAt) {
-      wallMs += completedAt - startedAt;
-    }
-    if (!Number.isFinite(startedAt)) continue;
-    // Per-step TTFT: gap from the previous item's completion (or turn start)
-    // to the next reasoning/tool item's start — the first token of that step.
+    const turnStartedAt = epochMillis(turn.startedAt as WireTime);
+    if (!Number.isFinite(turnStartedAt)) continue;
+    const stats = computeTurnTokenStats(turn);
+    const outputTokens = stats !== null && !hasNoTurnUsage(stats) ? (stats.outputTokens ?? 0) : 0;
+
     const turnItems = (itemsByTurn.get(String(turn.id)) ?? []).toSorted((a, b) => {
       const aStart = epochMillis(a.startedAt as WireTime);
       const bStart = epochMillis(b.startedAt as WireTime);
-      return (Number.isFinite(aStart) ? aStart : 0) - (Number.isFinite(bStart) ? bStart : 0);
+      const aKey = Number.isFinite(aStart) ? aStart : epochMillis(a.completedAt as WireTime);
+      const bKey = Number.isFinite(bStart) ? bStart : epochMillis(b.completedAt as WireTime);
+      return (Number.isFinite(aKey) ? aKey : 0) - (Number.isFinite(bKey) ? bKey : 0);
     });
-    let prevEnd = startedAt;
+
+    let stepStart = turnStartedAt;
+    let firstAt: number | null = null;
+    let turnDecodeMs = 0;
+    let turnModelMs = 0;
+    const closeStep = (settledAt: number | null) => {
+      if (firstAt !== null && settledAt !== null && settledAt >= firstAt) {
+        turnDecodeMs += settledAt - firstAt;
+        const ttft = firstAt - stepStart;
+        if (ttft >= 0 && ttft <= 300_000) ttftSamples.push(ttft);
+        if (settledAt >= stepStart) turnModelMs += settledAt - stepStart;
+      }
+      firstAt = null;
+    };
+
     for (const item of turnItems) {
       const itemStart = epochMillis(item.startedAt as WireTime);
-      if (
-        Number.isFinite(itemStart) &&
-        (item.type === "reasoning" || TOOL_ITEM_TYPES.has(item.type))
-      ) {
-        const gap = itemStart - prevEnd;
-        if (gap >= 0 && gap <= 300_000) ttftSamples.push(gap);
-      }
       const itemEnd = epochMillis(item.completedAt as WireTime);
-      if (Number.isFinite(itemEnd) && itemEnd > prevEnd) prevEnd = itemEnd;
+      const start = Number.isFinite(itemStart) ? itemStart : null;
+      const end = Number.isFinite(itemEnd) ? itemEnd : start;
+      if (item.type === "reasoning") {
+        if (firstAt === null) firstAt = start;
+      } else if (TOOL_ITEM_TYPES.has(item.type)) {
+        if (firstAt === null) firstAt = start;
+        closeStep(start);
+        if (end !== null) stepStart = end;
+      } else if (item.type === "assistant_message") {
+        if (firstAt === null) firstAt = start;
+        closeStep(end);
+        if (end !== null) stepStart = end;
+      } else if (item.type === "user_input_request") {
+        if (firstAt === null) firstAt = start;
+        closeStep(start);
+        if (end !== null) stepStart = end;
+      }
+    }
+
+    modelMs += turnModelMs;
+    if (outputTokens > 0 && turnDecodeMs >= turnModelMs * 0.02 && turnDecodeMs > 0) {
+      credibleOutputTokens += outputTokens;
+      credibleDecodeMs += turnDecodeMs;
     }
   }
-  const llmMs = wallMs > 0 ? Math.max(0, wallMs - toolMs - waitMs) : itemLlmMs;
 
-  // Session generation speed: total output over derived LLM time, matching the
-  // harness StatsLine definition. Falls back to the latest turn's effective
-  // rate when no completed turn timing is available yet.
+  const llmMs = modelMs > 0 ? modelMs : itemLlmMs;
+  // Harness TPS: total output over total generation (decode) seconds. Falls
+  // back to output over model (call-latency) time when no turn has credible
+  // streaming windows, then to the latest upstream per-turn rate.
   const generationTps =
-    llmMs > 0 && tokenStats.outputTokens > 0 ? tokenStats.outputTokens / (llmMs / 1000) : null;
+    credibleDecodeMs > 0 ? credibleOutputTokens / (credibleDecodeMs / 1000) : null;
+  const modelTps =
+    generationTps === null && llmMs > 0 && tokenStats.outputTokens > 0
+      ? tokenStats.outputTokens / (llmMs / 1000)
+      : null;
 
   return {
     turns: userTurns > 0 ? userTurns : turns.length,
@@ -177,7 +210,8 @@ function aggregateSessionStats(
       ttftSamples.length > 0
         ? ttftSamples.reduce((sum, value) => sum + value, 0) / ttftSamples.length
         : null,
-    tps: generationTps ?? latestTurnTps,
+    tps: generationTps ?? modelTps ?? latestTurnTps,
+    generationMs: credibleDecodeMs > 0 ? credibleDecodeMs : null,
   };
 }
 
@@ -297,10 +331,27 @@ export function ComposerStatsStrip({
 
   const usedTokens = liveTokenUsage?.usedTokens ?? null;
   // Some providers never report maxTokens on the live snapshot. Fall back to
-  // the most recent window size reported by an earlier turn in this thread.
+  // the most recent window size reported by an earlier turn *with the same
+  // model* in this thread (window sizes differ per model).
+  let currentModel: string | null = null;
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const turn = turns[index];
+    const model = turn?.turnTokenUsage?.models?.[0] ?? turn?.model ?? null;
+    if (model !== null && model !== undefined && model !== "") {
+      currentModel = model;
+      break;
+    }
+  }
   let fallbackMaxTokens: number | null = null;
   for (let index = turns.length - 1; index >= 0; index -= 1) {
-    const reported = turns[index]?.tokenUsage?.maxTokens ?? null;
+    const turn = turns[index];
+    if (turn === undefined) continue;
+    const sameModel =
+      currentModel !== null &&
+      ((turn.turnTokenUsage?.models?.includes(currentModel) ?? false) ||
+        turn.model === currentModel);
+    if (!sameModel) continue;
+    const reported = turn.tokenUsage?.maxTokens ?? null;
     if (reported !== null && reported > 0) {
       fallbackMaxTokens = reported;
       break;
@@ -358,6 +409,14 @@ export function ComposerStatsStrip({
                       {
                         label: "Avg time to first token (TTFT)",
                         value: `${(sessionStats.avgTtftMs / 1000).toFixed(1)}s`,
+                      },
+                    ]
+                  : []),
+                ...(sessionStats.generationMs !== null
+                  ? [
+                      {
+                        label: "Generation time (decode)",
+                        value: compactDuration(sessionStats.generationMs),
                       },
                     ]
                   : []),
