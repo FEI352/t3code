@@ -384,7 +384,7 @@ export function ComposerStatsStrip({
         fontFamily: "'LXGW WenKai', '霞鹜文楷', 'STSong', 'STFangsong', serif",
         lineHeight: 1.4,
       }}
-      className="pointer-events-auto relative z-10 mx-auto flex w-fit flex-wrap items-center justify-center gap-x-4 pb-1.5 pt-2 text-xs text-muted-foreground"
+      className="pointer-events-auto relative z-10 mx-auto flex w-fit flex-wrap items-center justify-center gap-x-4 pb-1.5 pt-1.5 text-xs text-muted-foreground"
     >
       {showSession ? (
         <span className="relative inline-flex">
