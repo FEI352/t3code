@@ -374,13 +374,13 @@ export function ComposerStatsStrip({
     setOpenPanel((current) => (current === panel ? null : panel));
 
   const groupClass =
-    "relative inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 tabular-nums transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring";
+    "relative inline-flex items-center gap-1 rounded-md px-1 py-0.5 tabular-nums transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring";
 
   return (
     <div
       ref={wrapRef}
       data-composer-stats-strip="true"
-      className="pointer-events-auto relative z-10 flex flex-wrap items-center justify-center gap-x-3 gap-y-0.5 pt-1.5 text-2xs text-muted-foreground"
+      className="pointer-events-auto relative z-10 mx-auto flex w-fit flex-wrap items-center justify-center gap-x-1 gap-y-0.5 pt-1.5 text-2xs text-muted-foreground"
     >
       {showSession ? (
         <span className="relative inline-flex">
