@@ -98,9 +98,9 @@ function aggregateSessionStats(
 ): SessionStats {
   let steps = 0;
   let userTurns = 0;
-  let llmMs = 0;
+  let itemLlmMs = 0;
   let toolMs = 0;
-  const firstLlmStartByTurn = new Map<string, number>();
+  let waitMs = 0;
 
   for (const item of items) {
     if (item.type === "user_message") userTurns += 1;
@@ -108,35 +108,63 @@ function aggregateSessionStats(
 
     if (LLM_ITEM_TYPES.has(item.type)) {
       const durationMs = durationMsOf(item);
-      if (durationMs !== null) llmMs += durationMs;
-      if (item.providerTurnId !== null && item.providerTurnId !== undefined) {
-        const startedAt = epochMillis(item.startedAt as WireTime);
-        if (Number.isFinite(startedAt)) {
-          const key = String(item.providerTurnId);
-          const current = firstLlmStartByTurn.get(key);
-          if (current === undefined || startedAt < current) {
-            firstLlmStartByTurn.set(key, startedAt);
-          }
-        }
-      }
+      if (durationMs !== null) itemLlmMs += durationMs;
     } else if (TOOL_ITEM_TYPES.has(item.type)) {
       const durationMs = durationMsOf(item);
       if (durationMs !== null) toolMs += durationMs;
+    } else if (item.type === "user_input_request") {
+      const durationMs = durationMsOf(item);
+      if (durationMs !== null) waitMs += durationMs;
     }
   }
 
+  // Assistant/reasoning item durations are unreliable (some providers stamp
+  // startedAt at completion), so LLM time is derived as turn wall-clock minus
+  // measured tool execution and time spent waiting on the user. The item sum
+  // is only a fallback when no turn has completed yet.
+  let wallMs = 0;
   const ttftSamples: number[] = [];
+  const itemsByTurn = new Map<string, ComposerStatsItem[]>();
+  for (const item of items) {
+    if (item.providerTurnId === null || item.providerTurnId === undefined) continue;
+    const key = String(item.providerTurnId);
+    const list = itemsByTurn.get(key);
+    if (list === undefined) itemsByTurn.set(key, [item]);
+    else list.push(item);
+  }
   for (const turn of turns) {
     const startedAt = epochMillis(turn.startedAt as WireTime);
-    const firstLlmStart = firstLlmStartByTurn.get(String(turn.id));
-    if (Number.isFinite(startedAt) && firstLlmStart !== undefined && firstLlmStart >= startedAt) {
-      ttftSamples.push(firstLlmStart - startedAt);
+    const completedAt = epochMillis(turn.completedAt as WireTime);
+    if (Number.isFinite(startedAt) && Number.isFinite(completedAt) && completedAt > startedAt) {
+      wallMs += completedAt - startedAt;
+    }
+    if (!Number.isFinite(startedAt)) continue;
+    // Per-step TTFT: gap from the previous item's completion (or turn start)
+    // to the next reasoning/tool item's start — the first token of that step.
+    const turnItems = (itemsByTurn.get(String(turn.id)) ?? []).toSorted((a, b) => {
+      const aStart = epochMillis(a.startedAt as WireTime);
+      const bStart = epochMillis(b.startedAt as WireTime);
+      return (Number.isFinite(aStart) ? aStart : 0) - (Number.isFinite(bStart) ? bStart : 0);
+    });
+    let prevEnd = startedAt;
+    for (const item of turnItems) {
+      const itemStart = epochMillis(item.startedAt as WireTime);
+      if (
+        Number.isFinite(itemStart) &&
+        (item.type === "reasoning" || TOOL_ITEM_TYPES.has(item.type))
+      ) {
+        const gap = itemStart - prevEnd;
+        if (gap >= 0 && gap <= 300_000) ttftSamples.push(gap);
+      }
+      const itemEnd = epochMillis(item.completedAt as WireTime);
+      if (Number.isFinite(itemEnd) && itemEnd > prevEnd) prevEnd = itemEnd;
     }
   }
+  const llmMs = wallMs > 0 ? Math.max(0, wallMs - toolMs - waitMs) : itemLlmMs;
 
-  // Session generation speed: total output over measured LLM (streaming) time,
-  // matching the harness StatsLine definition. Falls back to the latest turn's
-  // effective rate when no item timing is available yet.
+  // Session generation speed: total output over derived LLM time, matching the
+  // harness StatsLine definition. Falls back to the latest turn's effective
+  // rate when no completed turn timing is available yet.
   const generationTps =
     llmMs > 0 && tokenStats.outputTokens > 0 ? tokenStats.outputTokens / (llmMs / 1000) : null;
 
@@ -180,16 +208,18 @@ function StatsPopover({
   headerValue,
   rows,
   align,
+  progressPercent = null,
 }: {
   readonly title: string;
   readonly headerValue: string;
   readonly rows: ReadonlyArray<{ readonly label: string; readonly value: string }>;
   readonly align: "left" | "center" | "right";
+  readonly progressPercent?: number | null;
 }) {
   return (
     <div
       className={cn(
-        "absolute bottom-full z-30 mb-2 w-[320px] max-w-[85vw] rounded-xl border border-border bg-popover p-3 text-left shadow-xl",
+        "absolute bottom-full z-30 mb-2 w-[320px] max-w-[85vw] rounded-xl border border-border/60 bg-popover/70 p-3 text-left shadow-2xl backdrop-blur-xl backdrop-saturate-150",
         align === "left" && "left-0",
         align === "center" && "left-1/2 -translate-x-1/2",
         align === "right" && "right-0",
@@ -199,6 +229,20 @@ function StatsPopover({
         <span className="text-xs font-medium text-foreground">{title}</span>
         <span className="font-mono text-xs tabular-nums text-foreground">{headerValue}</span>
       </div>
+      {progressPercent !== null ? (
+        <div
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={Math.round(progressPercent)}
+          className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-foreground/10"
+        >
+          <div
+            className="h-full rounded-full bg-gradient-to-r from-accent to-primary"
+            style={{ width: `${Math.max(0, Math.min(100, progressPercent))}%` }}
+          />
+        </div>
+      ) : null}
       <div className="flex flex-col gap-1.5 pt-2">
         {rows.map((row) => (
           <div key={row.label} className="flex items-baseline justify-between gap-3">
@@ -252,7 +296,19 @@ export function ComposerStatsStrip({
   const sessionStats = aggregateSessionStats(turns, items, tokenStats, latestTurnTps);
 
   const usedTokens = liveTokenUsage?.usedTokens ?? null;
-  const maxTokens = liveTokenUsage?.maxTokens ?? null;
+  // Some providers never report maxTokens on the live snapshot. Fall back to
+  // the most recent window size reported by an earlier turn in this thread.
+  let fallbackMaxTokens: number | null = null;
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const reported = turns[index]?.tokenUsage?.maxTokens ?? null;
+    if (reported !== null && reported > 0) {
+      fallbackMaxTokens = reported;
+      break;
+    }
+  }
+  const reportedMaxTokens = liveTokenUsage?.maxTokens ?? null;
+  const maxTokens = reportedMaxTokens ?? fallbackMaxTokens;
+  const maxTokensIsFallback = reportedMaxTokens === null && fallbackMaxTokens !== null;
   const contextPercent =
     usedTokens !== null && maxTokens !== null && maxTokens > 0
       ? Math.min(100, (usedTokens / maxTokens) * 100)
@@ -387,17 +443,25 @@ export function ComposerStatsStrip({
           {openPanel === "context" ? (
             <StatsPopover
               align="right"
-              title="Context window"
-              headerValue={
+              progressPercent={contextPercent}
+              title={
                 contextPercent !== null
-                  ? `${Math.round(contextPercent)}%`
+                  ? `${Math.round(contextPercent)}% of context used`
+                  : "Context window"
+              }
+              headerValue={
+                maxTokens !== null
+                  ? `~${compactTokens(usedTokens)} / ${compactTokens(maxTokens)}`
                   : `${group(usedTokens ?? 0)} tok`
               }
               rows={[
                 { label: "Used tokens", value: group(usedTokens ?? 0) },
                 {
                   label: "Window size",
-                  value: maxTokens !== null ? group(maxTokens) : "-",
+                  value:
+                    maxTokens !== null
+                      ? `${maxTokensIsFallback ? "~" : ""}${group(maxTokens)}`
+                      : "-",
                 },
                 {
                   label: "Remaining",
@@ -406,6 +470,15 @@ export function ComposerStatsStrip({
                       ? group(Math.max(0, Math.round(maxTokens - usedTokens)))
                       : "-",
                 },
+                ...(liveTokenUsage?.cachedInputTokens !== undefined &&
+                liveTokenUsage.cachedInputTokens > 0
+                  ? [
+                      {
+                        label: "Cached input (last call)",
+                        value: `~${compactTokens(liveTokenUsage.cachedInputTokens)}`,
+                      },
+                    ]
+                  : []),
               ]}
             />
           ) : null}
