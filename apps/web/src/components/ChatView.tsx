@@ -4443,7 +4443,7 @@ export default function ChatView(props: ChatViewProps) {
                       aria-hidden
                       className={
                         settings.showTurnTokenUsage
-                          ? "h-[calc(env(safe-area-inset-bottom))]"
+                          ? "h-[calc(env(safe-area-inset-bottom)+0.25rem)] sm:h-[calc(env(safe-area-inset-bottom)+0.375rem)]"
                           : "h-[calc(env(safe-area-inset-bottom)+1rem)] sm:h-[calc(env(safe-area-inset-bottom)+1.25rem)]"
                       }
                     />
